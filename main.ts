@@ -1,19 +1,22 @@
-// Sela — a tiny momentum-rotation bot for the Solana hourly-bars replay.
+// Sela — a dip-buying bot for the Solana hourly-bars replay.
 //
 // hello: the harness greets the bot with the universe, capital and caps, then
 // sends one batch of bars per hour; the bot answers each batch with orders.
-// Strategy, in plain words:
-//   - Follow the trend: hold only symbols whose fast EMA sits above its slow
-//     EMA and whose trailing 24-bar return is positive.
-//   - Rank the qualifying symbols by that 24-bar return and hold the best 3,
-//     rebalancing every 8 bars, long only, never more than 25% of equity in
-//     any one symbol (the harness cap).
-//   - Cut losers fast: sell a position that falls 6% under its entry cost,
-//     8% under its peak value since entry, or whose fast EMA drops under its
-//     slow EMA. A sell's proceeds never fund a buy in the same reply, so buys
-//     wait for the next batch after any sell.
+// The idea, in plain words: hourly memecoin bars are choppy — trends that
+// look strong at the close usually mean-revert within a few bars, so chasing
+// them bleeds. Sharp dips bounce instead. This bot buys a dip and banks a
+// small, quick profit:
+//   - Entry: a symbol is oversold — its CCI(14) at or under -50, a standard
+//     overbought/oversold gauge over the typical price — while its medium
+//     trend is still up (EMA(12) above EMA(26)) and it has not fallen more
+//     than 10% over the last 48 bars (no catching a collapsing knife).
+//   - Exit: take profit at +2% over entry cost, or stop out at -2% under it.
+//     No trailing, no re-entry the same bar a symbol was sold on.
+//   - Size: at most 5 open positions, each at most 25% of equity (the
+//     harness cap), bought from cash on hand only — a sell decided on this
+//     bar fills at the next open and never funds a buy in the same reply.
 //   - Otherwise sit in USDC. In a falling market that is the whole edge:
-//     buy-and-hold bleeds while this bot waits in cash.
+//     buy-and-hold bleeds while this bot waits in cash and picks up bounces.
 // Everything is deterministic: no clock, no randomness, no environment, no
 // network — the same bars always give the same orders, run after run.
 
@@ -33,38 +36,41 @@ interface Hello {
 interface Bar { symbol: string; t: number; o: U64; h: U64; l: U64; c: U64; v: U64 | null; o_depth: U64[]; c_depth: U64[] }
 interface Position { symbol: string; qty: U64; cost_quote_units: U64 }
 interface Account { cash_quote_units: U64; positions: Position[]; equity_quote_units: U64 }
-interface Fill { client_id: string; symbol: string; side: string; status: string; reason: string | null; decided_bar: number; fill_bar: number; price: U64; qty: U64; notional_quote_units: U64; fee_quote_units: U64 }
-interface Batch { type: 'batch'; seq: number; t: number; bars: Bar[]; fills: Fill[]; account: Account }
+interface Batch { type: 'batch'; seq: number; t: number; bars: Bar[]; fills: unknown[]; account: Account }
 type Order =
   | { side: 'buy'; client_id: string; symbol: string; notional_quote_units: U64; max_slippage_bps: number }
   | { side: 'sell'; client_id: string; symbol: string; qty: U64; max_slippage_bps: number };
 
 // --- strategy parameters ----------------------------------------------------
-const FAST_SPAN = 8; // bars for the fast EMA
-const SLOW_SPAN = 21; // bars for the slow EMA
-const LOOKBACK = 24; // bars for the momentum ranking
-const TOP_N = 3; // symbols held at most
-const REBALANCE_EVERY = 8; // bars between rotations
-const STOP_FROM_COST_BPS = 600; // sell at -6% from entry cost
-const STOP_FROM_PEAK_BPS = 800; // sell at -8% from the peak value held
+const FAST_SPAN = 12; // bars for the faster EMA (trend gate)
+const SLOW_SPAN = 26; // bars for the slower EMA (trend gate)
+const CCI_BARS = 14; // bars for the CCI dip gauge
+const CCI_ENTRY_AT_MOST = -50; // oversold: enter at or under this CCI
+const CCI_SCALE = 0.015; // Lambert's constant, as the CCI divides by it
+const MAX_FALL_48 = -0.10; // skip a symbol down more than 10% in 48 bars
+const TAKE_PROFIT = 102n; // exit at 102% of entry cost (+2%): +1% banked too
+// little per win on these choppy bars, +3% rarely reached and leaves only 9
+// trades on the dev window — +2% is the tested middle.
+const STOP_LOSS = 98n; // exit at 98% of entry cost (-2%)
+const MAX_POSITIONS = 5; // symbols held at most
 const MAX_SLIPPAGE_BPS = 100; // 1% past the close the order was decided on
 const BPS = 10_000n;
 
 // --- per-symbol series --------------------------------------------------------
 interface Series {
   closes: number[]; // close price in USDC (float), one per bar seen
+  typical: number[]; // last CCI_BARS typical prices (h+l+c)/3, oldest first
   fast: number | null; // EMA(FAST_SPAN), seeded as the mean of its first span
   slow: number | null; // EMA(SLOW_SPAN), seeded the same way
   fastWarm: number[];
   slowWarm: number[];
-  peak: bigint; // highest position value seen since entry, quote units
 }
 
 const series = new Map<string, Series>();
 function getSeries(symbol: string): Series {
   let s = series.get(symbol);
   if (s === undefined) {
-    s = { closes: [], fast: null, slow: null, fastWarm: [], slowWarm: [], peak: 0n };
+    s = { closes: [], typical: [], fast: null, slow: null, fastWarm: [], slowWarm: [] };
     series.set(symbol, s);
   }
   return s;
@@ -77,6 +83,15 @@ function emaStep(warm: number[], span: number, value: number | null, close: numb
   return null;
 }
 
+/** CCI(14) of the symbol's latest bar: (typical - mean) / (0.015 x mean abs deviation). */
+function cci(s: Series): number | null {
+  if (s.typical.length < CCI_BARS) return null;
+  const mean = s.typical.reduce((a, x) => a + x, 0) / CCI_BARS;
+  const mad = s.typical.reduce((a, x) => a + Math.abs(x - mean), 0) / CCI_BARS;
+  if (mad === 0) return 0;
+  return (s.typical[s.typical.length - 1]! - mean) / (CCI_SCALE * mad);
+}
+
 // --- bot state ----------------------------------------------------------------
 let hello: Hello | null = null;
 let warmupBars = 0;
@@ -85,8 +100,7 @@ let cash = 0n;
 let equity = 0n;
 const positions = new Map<string, { qty: bigint; cost: bigint }>();
 const symbols = new Map<string, HelloSymbol>();
-let nextRebalance = LOOKBACK;
-let pendingBuys: string[] | null = null;
+const latestBar = new Map<string, Bar>();
 let nextClientId = 1;
 
 function clientId(): string {
@@ -97,107 +111,54 @@ function clientId(): string {
 function valueOf(symbol: string): bigint {
   const p = positions.get(symbol);
   const s = symbols.get(symbol);
-  const ser = series.get(symbol);
-  if (p === undefined || s === undefined || ser === undefined || ser.closes.length === 0) return 0n;
-  const lastBar = latestBar.get(symbol);
-  if (lastBar === undefined) return 0n;
-  const price = BigInt(lastBar.c);
-  const quoteScale = hello!.capital.quote_scale;
-  return (p.qty * price * 10n ** BigInt(quoteScale)) / 10n ** BigInt(s.qty_scale + s.price_scale);
+  const b = latestBar.get(symbol);
+  if (p === undefined || s === undefined || b === undefined || hello === null) return 0n;
+  const price = BigInt(b.c);
+  return (p.qty * price * 10n ** BigInt(hello.capital.quote_scale)) / 10n ** BigInt(s.qty_scale + s.price_scale);
 }
 
-const latestBar = new Map<string, Bar>();
-
-/** Trailing 24-bar return as a cross-multiplied comparison: a over b wins when a.now*a.then... (see rank). */
-function rankedTargets(): string[] {
-  const ranked: { symbol: string; now: number; then: number }[] = [];
-  for (const [symbol, s] of series) {
-    if (s.closes.length <= LOOKBACK) continue;
-    if (s.fast === null || s.slow === null || s.fast <= s.slow) continue;
-    const now = s.closes[s.closes.length - 1]!;
-    const then = s.closes[s.closes.length - 1 - LOOKBACK]!;
-    if (now <= then) continue; // momentum must be positive
-    ranked.push({ symbol, now, then });
-  }
-  ranked.sort((a, b) => {
-    const l = a.now / a.then;
-    const r = b.now / b.then;
-    if (l !== r) return r - l; // best return first
-    return a.symbol < b.symbol ? -1 : a.symbol > b.symbol ? 1 : 0;
-  });
-  return ranked.slice(0, TOP_N).map((x) => x.symbol);
-}
-
-function buyOrders(want: readonly string[]): Order[] {
-  if (hello === null) return [];
-  const { caps, fees } = hello;
-  const room = Math.min(TOP_N, caps.max_open_positions, caps.max_orders_per_bar) - positions.size;
-  const coming = want.filter((s) => !positions.has(s) && latestBar.has(s)).slice(0, Math.max(room, 0));
-  if (coming.length === 0 || cash <= 0n) return [];
-  const even = cash / BigInt(coming.length);
-  const byWeight = (BigInt(caps.max_weight_bps) * equity) / BPS;
-  const slice = even < byWeight ? even : byWeight;
-  if (slice <= 0n || slice < BigInt(fees.min_notional_quote_units)) return [];
-  return coming.map((symbol): Order => ({
-    side: 'buy', client_id: clientId(), symbol,
-    notional_quote_units: slice.toString(), max_slippage_bps: MAX_SLIPPAGE_BPS,
-  }));
-}
-
-function sellAll(symbol: string): Order | null {
-  const p = positions.get(symbol);
-  if (p === undefined || p.qty <= 0n) return null;
-  return { side: 'sell', client_id: clientId(), symbol, qty: p.qty.toString(), max_slippage_bps: MAX_SLIPPAGE_BPS };
-}
-
-/** Decide this batch's orders. Sells first; buys wait a batch after any sell. */
+/** Decide this batch's orders: exits first, then dip entries from cash on hand. */
 function decide(): Order[] {
   if (hello === null || seq < warmupBars) return [];
-  // Pending buys from a rebalance whose sells filled last bar.
-  if (pendingBuys !== null) {
-    const want = pendingBuys.filter((s) => {
-      const ser = series.get(s);
-      return ser !== undefined && ser.fast !== null && ser.slow !== null && ser.fast > ser.slow;
-    });
-    pendingBuys = null;
-    return buyOrders(want);
-  }
-  // Exits: stop-loss from cost, trailing stop from peak, EMA trend break.
-  const exits: Order[] = [];
+  const { caps, fees } = hello;
+  const orders: Order[] = [];
+  const sold = new Set<string>();
+  // Exits: bank +1% or cut at -2% of entry cost.
   for (const [symbol, p] of positions) {
-    const ser = series.get(symbol);
     const v = valueOf(symbol);
-    if (ser !== undefined && v > ser.peak) ser.peak = v;
-    const trendBroken = ser !== undefined && ser.fast !== null && ser.slow !== null && ser.fast < ser.slow;
-    const underCost = v * BPS < p.cost * (BPS - BigInt(STOP_FROM_COST_BPS));
-    const underPeak = ser !== undefined && ser.peak > 0n && v * BPS < ser.peak * (BPS - BigInt(STOP_FROM_PEAK_BPS));
-    if (trendBroken || underCost || underPeak) {
-      const o = sellAll(symbol);
-      if (o !== null) exits.push(o);
+    if (v * 100n >= p.cost * TAKE_PROFIT || v * 100n <= p.cost * STOP_LOSS) {
+      orders.push({ side: 'sell', client_id: clientId(), symbol, qty: p.qty.toString(), max_slippage_bps: MAX_SLIPPAGE_BPS });
+      sold.add(symbol);
     }
   }
-  if (exits.length > 0) return exits;
-  // Rotation, every REBALANCE_EVERY bars once history is long enough.
-  if (seq < nextRebalance) return [];
-  nextRebalance = seq + REBALANCE_EVERY;
-  const want = rankedTargets();
-  const sells: Order[] = [];
-  for (const [symbol] of positions) {
-    if (!want.includes(symbol)) {
-      const o = sellAll(symbol);
-      if (o !== null) sells.push(o);
+  // Entries: oversold dip, trend still up, no recent collapse.
+  let room = Math.min(MAX_POSITIONS, caps.max_open_positions) - positions.size;
+  let spendable = cash;
+  for (const { symbol } of hello.symbols) {
+    if (room <= 0 || orders.length >= caps.max_orders_per_bar) break;
+    if (positions.has(symbol) || sold.has(symbol)) continue;
+    const s = series.get(symbol);
+    if (s === undefined || s.fast === null || s.slow === null || s.fast <= s.slow) continue;
+    const c = cci(s);
+    if (c === null || c > CCI_ENTRY_AT_MOST) continue;
+    if (s.closes.length >= 49) {
+      const now = s.closes[s.closes.length - 1]!;
+      const then = s.closes[s.closes.length - 49]!;
+      if ((now - then) / then < MAX_FALL_48) continue;
     }
+    const byWeight = (BigInt(caps.max_weight_bps) * equity) / BPS;
+    let slice = spendable / BigInt(room);
+    if (slice > byWeight) slice = byWeight;
+    if (slice <= 0n || slice < BigInt(fees.min_notional_quote_units)) continue;
+    orders.push({ side: 'buy', client_id: clientId(), symbol, notional_quote_units: slice.toString(), max_slippage_bps: MAX_SLIPPAGE_BPS });
+    spendable -= slice;
+    room--;
   }
-  if (sells.length > 0) {
-    pendingBuys = want;
-    return sells;
-  }
-  return buyOrders(want);
+  return orders;
 }
 
 // --- the line loop: read hello / batch / done, answer one reply per batch ----
 const lines = createInterface({ input: process.stdin, crlfDelay: Infinity });
-const out = process.stdout;
 
 for await (const line of lines) {
   if (line.trim() === '') continue;
@@ -208,7 +169,6 @@ for await (const line of lines) {
     cash = BigInt(hello.capital.quote_units);
     equity = cash;
     for (const s of hello.symbols) symbols.set(s.symbol, s);
-    nextRebalance = Math.max(LOOKBACK, warmupBars);
     continue;
   }
   if (msg.type === 'batch') {
@@ -216,11 +176,14 @@ for await (const line of lines) {
     seq = batch.seq;
     for (const b of batch.bars) {
       latestBar.set(b.symbol, b);
-      const s = getSeries(b.symbol);
       const sym = symbols.get(b.symbol);
       if (sym === undefined) continue;
-      const close = Number(BigInt(b.c)) / 10 ** sym.price_scale;
+      const scale = 10 ** sym.price_scale;
+      const close = Number(BigInt(b.c)) / scale;
+      const s = getSeries(b.symbol);
       s.closes.push(close);
+      s.typical.push((Number(BigInt(b.h)) + Number(BigInt(b.l)) + Number(BigInt(b.c))) / 3 / scale);
+      if (s.typical.length > CCI_BARS) s.typical.shift();
       s.fast = emaStep(s.fastWarm, FAST_SPAN, s.fast, close);
       s.slow = emaStep(s.slowWarm, SLOW_SPAN, s.slow, close);
     }
@@ -229,12 +192,9 @@ for await (const line of lines) {
     positions.clear();
     for (const p of batch.account.positions) {
       positions.set(p.symbol, { qty: BigInt(p.qty), cost: BigInt(p.cost_quote_units) });
-      const ser = getSeries(p.symbol);
-      if (ser.peak === 0n) ser.peak = valueOf(p.symbol);
     }
     const orders = decide();
-    const reply = JSON.stringify({ type: 'reply', seq: batch.seq, orders });
-    out.write(`${reply}\n`);
+    process.stdout.write(`${JSON.stringify({ type: 'reply', seq: batch.seq, orders })}\n`);
     continue;
   }
   if (msg.type === 'done') break;
