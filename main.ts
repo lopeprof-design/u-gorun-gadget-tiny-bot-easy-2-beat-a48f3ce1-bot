@@ -123,7 +123,7 @@ function decide(): Order[] {
   const { caps, fees } = hello;
   const orders: Order[] = [];
   const sold = new Set<string>();
-  // Exits: bank +1% or cut at -2% of entry cost.
+  // Exits: bank +2% or cut at -2% of entry cost.
   for (const [symbol, p] of positions) {
     const v = valueOf(symbol);
     if (v * 100n >= p.cost * TAKE_PROFIT || v * 100n <= p.cost * STOP_LOSS) {
